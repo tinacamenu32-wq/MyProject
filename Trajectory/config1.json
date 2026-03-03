@@ -1,0 +1,48 @@
+{
+    "USE_CAMERA": false,
+    "CAMERA_IP": "192.168.1.2",
+    "CAMERA_USER": "admin",
+    "CAMERA_PASS": "Mb123456",
+    "CAMERA_CHANNEL": 1,
+    "VIDEO_PATH": "C:\\app\\pyworkplace\\yolo\\ultralytics-8.3.183\\runs\\detect\\trajectory\\record_20251113_062209\\camera_0 - Trim.mp4",
+    "MODEL_PATH": "model\\yolov8n.pt",
+    "OUTPUT_ROOT": "C:\\app\\pyworkplace\\yolo\\ultralytics-8.3.183\\output",
+    "CONF_THRES": 0.6,
+    "TARGET_FPS": 25,
+    "DETECT_CLASSES": [
+        0,
+        1,
+        2,
+        7
+    ],
+    "MAX_TRACK_SECONDS": 3,
+    "PTS_SRC_RATIO": [
+        [
+            0.0797,
+            0.6333
+        ],
+        [
+            0.7344,
+            0.8
+        ],
+        [
+            0.8328,
+            0.2111
+        ],
+        [
+            0.3812,
+            0.2056
+        ]
+    ],
+    "X_LENGTH_M": 6,
+    "Y_LENGTH_M": 6,
+    "CAMERA_PARAM_FILE": "camera_params_2.npz",
+    "MYSQL": {
+        "HOST": "127.0.0.1",
+        "PORT": 3306,
+        "USER": "root",
+        "PASSWORD": "123456",
+        "DB": "yolo_result"
+    },
+    "SAVE_INTERVAL": 10
+}
