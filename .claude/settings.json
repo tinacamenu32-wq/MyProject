@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/opt/miniconda3/envs/yolo/bin/python -c ' *)"
+    ]
+  }
+}
