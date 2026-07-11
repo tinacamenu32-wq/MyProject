@@ -4,3 +4,11 @@ runs/
 datasets/
 *.pth
 *.onnx
+videos/
+captured_images/
+first_sighting_photos/
+calibration_data/
+calibration2/
+*.npz
+config1.json
+cameras.json
