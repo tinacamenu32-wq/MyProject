@@ -29,7 +29,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QDialog, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox,
     QGroupBox, QGridLayout, QProgressBar, QStatusBar, QMessageBox, QFileDialog,
-    QComboBox, QDialogButtonBox, QPlainTextEdit, QListWidget, QSizePolicy,
+    QComboBox, QDialogButtonBox, QPlainTextEdit, QListWidget, QListWidgetItem, QSizePolicy,
     QStackedWidget, QSlider,
 )
 from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal, QTimer, QMutex, QMutexLocker, QRectF, QPointF
@@ -484,10 +484,6 @@ class DetectionWorker(QThread):
     @show_preview.setter
     def show_preview(self, v): self._show_preview = v
     @property
-    def write_db(self): return self._write_db
-    @write_db.setter
-    def write_db(self, v): self._write_db = v
-    @property
     def stats(self): return self._stats.copy()
 
     def run(self):
@@ -565,14 +561,20 @@ class DetectionWorker(QThread):
 
             # ---------- 透视变换 ----------
             pts_ratio = np.array(cfg.get("PTS_SRC_RATIO"), dtype=np.float32)
-            pts_src = np.zeros_like(pts_ratio)
-            pts_src[:, 0] = pts_ratio[:, 0] * frame_w
-            pts_src[:, 1] = pts_ratio[:, 1] * frame_h
-            X_LEN = cfg.get("X_LENGTH_M", 6); Y_LEN = cfg.get("Y_LENGTH_M", 6)
-            pts_dst = np.float32([[0, 0], [X_LEN, 0], [X_LEN, Y_LEN], [0, Y_LEN]])
-            M_matrix = get_perspective_transform(pts_src, pts_dst)
-            M_inv = np.linalg.inv(M_matrix)
-            self.log_message.emit(f"✅ 透视变换矩阵已计算 (场地: {X_LEN}x{Y_LEN}m)")
+            pts_all_zero = np.all(np.abs(pts_ratio) < 1e-6)
+            if pts_all_zero:
+                self.log_message.emit("⚠ 未标定透视区域，物理坐标将为零，请先进行透视标定")
+                M_matrix = np.eye(3); M_inv = np.eye(3)
+                X_LEN = 1; Y_LEN = 1
+            else:
+                pts_src = np.zeros_like(pts_ratio)
+                pts_src[:, 0] = pts_ratio[:, 0] * frame_w
+                pts_src[:, 1] = pts_ratio[:, 1] * frame_h
+                X_LEN = cfg.get("X_LENGTH_M", 6); Y_LEN = cfg.get("Y_LENGTH_M", 6)
+                pts_dst = np.float32([[0, 0], [X_LEN, 0], [X_LEN, Y_LEN], [0, Y_LEN]])
+                M_matrix = get_perspective_transform(pts_src, pts_dst)
+                M_inv = np.linalg.inv(M_matrix)
+                self.log_message.emit(f"✅ 透视变换矩阵已计算 (场地: {X_LEN}x{Y_LEN}m)")
 
             # ---------- YOLO（使用预加载缓存，避免重复下载）----------
             self.log_message.emit("加载 YOLO 模型...")
@@ -841,15 +843,14 @@ class RecordWorker(QThread):
     error_occurred = pyqtSignal(str)
     recording_finished = pyqtSignal(str)
 
-    def __init__(self, config: ConfigManager, output_dir: str, do_undistort: bool = False):
+    def __init__(self, config: ConfigManager, output_path: str, do_undistort: bool = False):
         super().__init__()
-        self._config = config; self._output_dir = output_dir; self._running = False
+        self._config = config; self._output_path = output_path; self._running = False
         self._do_undistort = do_undistort
 
     def run(self):
         self._running = True; cfg = self._config
-        os.makedirs(self._output_dir, exist_ok=True)
-        output_path = os.path.join(self._output_dir, "camera_1.mp4")
+        os.makedirs(os.path.dirname(self._output_path) or "videos", exist_ok=True)
         try:
             # 加载去畸变参数
             camera_matrix, dist_coeffs = None, None
@@ -888,9 +889,9 @@ class RecordWorker(QThread):
             fps=cap.get(cv2.CAP_PROP_FPS) or 25
             fw=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
             fh=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
-            writer=cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (fw,fh))
+            writer=cv2.VideoWriter(self._output_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (fw,fh))
             if not writer.isOpened(): self.error_occurred.emit("无法创建视频文件"); cap.release(); return
-            LogSignalBus.log(f"开始录制: {output_path}")
+            LogSignalBus.log(f"开始录制: {self._output_path}")
             start_time=time.time()
             frame_count = 0
             while self._running:
@@ -907,8 +908,8 @@ class RecordWorker(QThread):
                 self.time_updated.emit(f"{elapsed//3600:02d}:{(elapsed%3600)//60:02d}:{elapsed%60:02d}")
                 self.msleep(10)
             writer.release(); cap.release()
-            LogSignalBus.log(f"录制完成: {output_path}")
-            self.recording_finished.emit(output_path)
+            LogSignalBus.log(f"录制完成: {self._output_path}")
+            self.recording_finished.emit(self._output_path)
         except Exception as e:
             self.error_occurred.emit(str(e)); traceback.print_exc()
 
@@ -995,68 +996,6 @@ class PerspectiveWidget(QWidget):
 
 
 # ============================================================
-# SettingsDialog — 配置编辑弹窗
-# ============================================================
-class SettingsDialog(QDialog):
-    def __init__(self, config: ConfigManager, parent=None):
-        super().__init__(parent)
-        self._cfg = config
-        self.setWindowTitle("系统设置")
-        self.resize(600, 650)
-        self.setMinimumSize(500, 550)
-        self._setup_ui()
-        self._load()
-
-    def _setup_ui(self):
-        layout = QVBoxLayout(self)
-        tabs = QTabWidget()
-
-        # ---- 视频源 ----
-        w_src = QWidget(); g_src = QGridLayout(w_src); g_src.setSpacing(6)
-        self._chk_cam = QCheckBox("使用 RTSP 摄像头"); g_src.addWidget(self._chk_cam, 0, 0, 1, 2)
-        g_src.addWidget(QLabel("IP 地址:"), 1, 0); self._edt_ip = QLineEdit(); g_src.addWidget(self._edt_ip, 1, 1)
-        g_src.addWidget(QLabel("用户名:"), 2, 0); self._edt_user = QLineEdit(); g_src.addWidget(self._edt_user, 2, 1)
-        g_src.addWidget(QLabel("密码:"), 3, 0); self._edt_pass = QLineEdit(); self._edt_pass.setEchoMode(QLineEdit.Password); g_src.addWidget(self._edt_pass, 3, 1)
-        g_src.addWidget(QLabel("通道:"), 4, 0); self._spn_ch = QSpinBox(); self._spn_ch.setRange(1,16); g_src.addWidget(self._spn_ch, 4, 1)
-        g_src.addWidget(QLabel("视频路径:"), 5, 0)
-        rv=QHBoxLayout(); self._edt_video = QLineEdit(); rv.addWidget(self._edt_video)
-        btn=QPushButton("浏览"); btn.clicked.connect(lambda:self._browse(self._edt_video,"视频 (*.mp4 *.avi *.mkv);;所有 (*)")); rv.addWidget(btn)
-        g_src.addLayout(rv, 5, 1)
-        tabs.addTab(w_src, "视频源")
-
-        layout.addWidget(tabs)
-
-        # 按钮
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.button(QDialogButtonBox.Cancel).setText("取消")
-        btns.accepted.connect(self._save_and_close)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-    def _browse(self, target, filt):
-        p,_ = QFileDialog.getOpenFileName(self, "选择", "", filt)
-        if p: target.setText(p)
-
-    def _load(self):
-        c=self._cfg
-        self._chk_cam.setChecked(c.get("USE_CAMERA",False))
-        self._edt_ip.setText(c.get("CAMERA_IP",""))
-        self._edt_user.setText(c.get("CAMERA_USER",""))
-        self._edt_pass.setText(c.get("CAMERA_PASS",""))
-        self._spn_ch.setValue(c.get("CAMERA_CHANNEL",1))
-        self._edt_video.setText(c.get("VIDEO_PATH",""))
-
-    def _save_and_close(self):
-        c=self._cfg
-        c.set("USE_CAMERA",self._chk_cam.isChecked())
-        c.set("CAMERA_IP",self._edt_ip.text()); c.set("CAMERA_USER",self._edt_user.text())
-        c.set("CAMERA_PASS",self._edt_pass.text()); c.set("CAMERA_CHANNEL",self._spn_ch.value())
-        c.set("VIDEO_PATH",self._edt_video.text())
-        c.save(); LogSignalBus.log("配置已保存")
-        self.accept()
-
-
-# ============================================================
 # CameraCalibDialog — 新建摄像头标定（上传棋盘格图片 → 生成 npz）
 # ============================================================
 class CameraCalibDialog(QDialog):
@@ -1081,7 +1020,7 @@ class CameraCalibDialog(QDialog):
         self._edt_name = QLineEdit(""); self._edt_name.setPlaceholderText("唯一标识，如: 门口摄像头-192.168.1.2"); gi.addWidget(self._edt_name, 0, 1)
 
         gi.addWidget(QLabel("类型:"), 1, 0)
-        self._cmb_type = QComboBox(); self._cmb_type.addItems(["本地摄像头", "RTSP 摄像头", "视频文件"]); gi.addWidget(self._cmb_type, 1, 1)
+        self._cmb_type = QComboBox(); self._cmb_type.addItems(["本地摄像头", "RTSP 摄像头"]); gi.addWidget(self._cmb_type, 1, 1)
         self._cmb_type.currentIndexChanged.connect(self._on_type_changed)
 
         # RTSP 字段
@@ -1449,6 +1388,239 @@ class VideoPlayerDialog(QDialog):
 
 
 # ============================================================
+# RecordedVideoDialog — 已录制视频列表
+# ============================================================
+class RecordedVideoDialog(QDialog):
+    detect_requested = pyqtSignal(str)  # 请求对选中的视频进行检测
+
+    def __init__(self, parent=None, show_detect_btn=False):
+        super().__init__(parent)
+        self.setWindowTitle("视频和照片")
+        self.resize(600, 400)
+        self._show_detect_btn = show_detect_btn
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        self._list = QListWidget()
+        self._list.setStyleSheet("background-color:#1e1e1e; color:#ccc; font-size:12px;")
+        layout.addWidget(self._list)
+        btn_row = QHBoxLayout()
+        btn_play = QPushButton("查看")
+        btn_play.clicked.connect(self._play)
+        btn_row.addWidget(btn_play)
+        if self._show_detect_btn:
+            btn_detect = QPushButton("检测此视频")
+            btn_detect.setStyleSheet("QPushButton { background-color: #2a6d2a; } QPushButton:hover { background-color: #358535; }")
+            btn_detect.clicked.connect(self._detect)
+            btn_row.addWidget(btn_detect)
+        btn_download = QPushButton("下载")
+        btn_download.clicked.connect(self._download)
+        btn_row.addWidget(btn_download)
+        btn_upload = QPushButton("上传")
+        btn_upload.clicked.connect(self._upload)
+        btn_row.addWidget(btn_upload)
+        btn_delete = QPushButton("删除")
+        btn_delete.clicked.connect(self._delete)
+        btn_row.addWidget(btn_delete)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+        self._refresh()
+
+    def _refresh(self):
+        self._list.clear()
+        if not os.path.exists("videos"):
+            return
+        for f in sorted(os.listdir("videos"), reverse=True):
+            path = os.path.join("videos", f)
+            if os.path.isdir(path):
+                continue
+            if f.startswith("record_") or f.startswith("photo_"):
+                size = os.path.getsize(path)
+                size_str = f"{size/1024/1024:.1f} MB" if size > 1024*1024 else f"{size/1024:.0f} KB"
+                icon = "🎬" if f.startswith("record_") else "📷"
+                item = QListWidgetItem(f"{icon} {f}  [{size_str}]")
+                item.setData(Qt.UserRole, path)
+                self._list.addItem(item)
+
+    def _play(self):
+        item = self._list.currentItem()
+        if not item: return
+        path = item.data(Qt.UserRole)
+        if not path or not os.path.exists(path):
+            return
+        if path.endswith(".mp4"):
+            VideoPlayerDialog(path, self).exec_()
+        else:
+            # 图片直接用系统预览
+            import subprocess; subprocess.run(["open", path])
+
+    def _detect(self):
+        item = self._list.currentItem()
+        if not item: return
+        path = item.data(Qt.UserRole)
+        if not path.endswith(".mp4"):
+            QMessageBox.warning(self, "提示", "请选择一个视频文件")
+            return
+        self.detect_requested.emit(path)
+        self.accept()
+
+    def _download(self):
+        item = self._list.currentItem()
+        if not item: return
+        path = item.data(Qt.UserRole)
+        save_path, _ = QFileDialog.getSaveFileName(self, "保存到", os.path.basename(path))
+        if save_path:
+            import shutil; shutil.copy2(path, save_path)
+
+    def _upload(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "选择文件", "",
+            "媒体 (*.mp4 *.avi *.jpg *.jpeg *.png *.bmp);;所有 (*)")
+        for f in files:
+            name = os.path.basename(f)
+            dst = os.path.join("videos", name)
+            import shutil; shutil.copy2(f, dst)
+        self._refresh()
+
+    def _delete(self):
+        item = self._list.currentItem()
+        if not item: return
+        path = item.data(Qt.UserRole)
+        reply = QMessageBox.question(self, "确认", f"删除 {os.path.basename(path)}？",
+                                      QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes and os.path.exists(path):
+            os.remove(path)
+            self._refresh()
+
+
+# ============================================================
+# AllCamerasDialog — 查看/编辑所有摄像头配置
+# ============================================================
+class AllCamerasDialog(QDialog):
+    add_camera_requested = pyqtSignal()
+
+    def __init__(self, reg: CameraRegistry, parent=None):
+        super().__init__(parent)
+        self._reg = reg
+        self.setWindowTitle("所有摄像头")
+        self.resize(550, 400)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        self._list = QListWidget()
+        self._list.setStyleSheet("background-color:#1e1e1e; color:#ccc; font-size:12px;")
+        layout.addWidget(self._list)
+        btn_row = QHBoxLayout()
+        btn_add = QPushButton("添加摄像头")
+        btn_add.clicked.connect(self.add_camera_requested.emit)
+        btn_row.addWidget(btn_add)
+        btn_edit = QPushButton("编辑配置")
+        btn_edit.clicked.connect(self._edit)
+        btn_row.addWidget(btn_edit)
+        btn_delete = QPushButton("删除")
+        btn_delete.clicked.connect(self._delete)
+        btn_row.addWidget(btn_delete)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+        self._refresh()
+
+    def _refresh(self):
+        self._list.clear()
+        for name in self._reg.list_cameras():
+            p = self._reg.get_camera(name)
+            use = "RTSP" if p.get("use_camera") else "本地"
+            ip = p.get("camera_ip", "")
+            calib = "已标定" if p.get("calib_file") else "未标定"
+            pts = p.get("pts_src_ratio", [[0]]*4)
+            has_pts = any(abs(r[0])>1e-6 or abs(r[1])>1e-6 for r in pts)
+            persp = "已透视" if has_pts else "未透视"
+            item = QListWidgetItem(f"{name}  [{use}]  IP:{ip}  {calib}  {persp}")
+            item.setData(Qt.UserRole, name)
+            self._list.addItem(item)
+
+    def _edit(self):
+        item = self._list.currentItem()
+        if not item: return
+        name = item.data(Qt.UserRole)
+        profile = self._reg.get_camera(name)
+        if not profile: return
+        dlg = CameraEditDialog(name, profile, self)
+        if dlg.exec_() == QDialog.Accepted:
+            new_profile = dlg.get_profile()
+            new_name = dlg.get_name()
+            if new_name != name:
+                self._reg.remove_camera(name)
+                self._reg.add_camera(new_name, new_profile)
+            else:
+                self._reg.update_camera(name, new_profile)
+            self._reg.set_active(new_name)
+            self._reg.save()
+            self._reg.sync_active_to_config(ConfigManager.instance())
+            self._refresh()
+
+    def _delete(self):
+        item = self._list.currentItem()
+        if not item: return
+        name = item.data(Qt.UserRole)
+        reply = QMessageBox.question(self, "确认", f"删除摄像头「{name}」？",
+                                      QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self._reg.remove_camera(name)
+            self._reg.save()
+            self._refresh()
+
+
+# ============================================================
+# CameraEditDialog — 编辑单个摄像头配置
+# ============================================================
+class CameraEditDialog(QDialog):
+    def __init__(self, name: str, profile: dict, parent=None):
+        super().__init__(parent)
+        self._name = name
+        self._profile = profile.copy()
+        self.setWindowTitle(f"编辑摄像头 - {name}")
+        self.resize(400, 350)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        g = QGridLayout(); g.setSpacing(6)
+        p = self._profile
+        g.addWidget(QLabel("名称:"), 0, 0)
+        self._edt_name = QLineEdit(self._name); g.addWidget(self._edt_name, 0, 1)
+        g.addWidget(QLabel("类型:"), 1, 0)
+        self._cmb_type = QComboBox(); self._cmb_type.addItems(["本地", "RTSP"]); self._cmb_type.setCurrentIndex(1 if p.get("use_camera") else 0); g.addWidget(self._cmb_type, 1, 1)
+        g.addWidget(QLabel("IP:"), 2, 0); self._edt_ip = QLineEdit(p.get("camera_ip","")); g.addWidget(self._edt_ip, 2, 1)
+        g.addWidget(QLabel("用户名:"), 3, 0); self._edt_user = QLineEdit(p.get("camera_user","")); g.addWidget(self._edt_user, 3, 1)
+        g.addWidget(QLabel("密码:"), 4, 0); self._edt_pass = QLineEdit(p.get("camera_pass",""))
+        self._edt_pass.setEchoMode(QLineEdit.Password); g.addWidget(self._edt_pass, 4, 1)
+        g.addWidget(QLabel("通道:"), 5, 0); self._spn_ch = QSpinBox(); self._spn_ch.setValue(p.get("camera_channel",1)); self._spn_ch.setRange(1,16); g.addWidget(self._spn_ch, 5, 1)
+        g.addWidget(QLabel("视频源:"), 6, 0); self._edt_video = QLineEdit(p.get("video_path","")); g.addWidget(self._edt_video, 6, 1)
+        g.addWidget(QLabel("标定文件:"), 7, 0); self._edt_calib = QLineEdit(p.get("calib_file","")); g.addWidget(self._edt_calib, 7, 1)
+        layout.addLayout(g)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Cancel).setText("取消")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def get_name(self) -> str:
+        return self._edt_name.text().strip()
+
+    def get_profile(self) -> dict:
+        p = self._profile.copy()
+        p["use_camera"] = self._cmb_type.currentIndex() == 1
+        p["camera_ip"] = self._edt_ip.text()
+        p["camera_user"] = self._edt_user.text()
+        p["camera_pass"] = self._edt_pass.text()
+        p["camera_channel"] = self._spn_ch.value()
+        p["video_path"] = self._edt_video.text()
+        p["calib_file"] = self._edt_calib.text()
+        return p
+
+
+# ============================================================
 # MainWindow — 中央视频预览 + 底部控制栏
 # ============================================================
 class MainWindow(QMainWindow):
@@ -1463,6 +1635,7 @@ class MainWindow(QMainWindow):
         self._is_previewing = False
         self._is_detecting = False
         self._is_recording = False
+        self._grid_was_checked = True
         self._is_persp_mode = False
         self._last_preview_frame: Optional[np.ndarray] = None
         self._grid_layer: Optional[np.ndarray] = None
@@ -1516,29 +1689,25 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._lbl_calib_status)
 
         toolbar.addSpacing(10)
-        btn_new_cam = QPushButton("新建摄像头")
-        btn_new_cam.setToolTip("注册新摄像头：填写连接信息 → 上传棋盘格照片标定 → 自动关联标定文件")
-        btn_new_cam.clicked.connect(self._open_camera_calib)
-        toolbar.addWidget(btn_new_cam)
+
+        btn_cameras = QPushButton("查看所有摄像头")
+        btn_cameras.clicked.connect(self._show_all_cameras)
+        toolbar.addWidget(btn_cameras)
 
         btn_persp = QPushButton("透视标定")
         btn_persp.setToolTip("为当前摄像头点选场地4个角点，建立像素→物理坐标映射")
         btn_persp.clicked.connect(self._open_perspective)
         toolbar.addWidget(btn_persp)
 
-        btn_settings = QPushButton("全局设置")
-        btn_settings.clicked.connect(self._open_settings)
-        toolbar.addWidget(btn_settings)
-
         btn_viewer = QPushButton("查看轨迹")
         btn_viewer.setToolTip("打开轨迹查看器，浏览数据库中已采集的轨迹和首次出现照片")
         btn_viewer.clicked.connect(self._open_trajectory_viewer)
         toolbar.addWidget(btn_viewer)
 
-        btn_delete = QPushButton("删除摄像头")
-        btn_delete.setToolTip("从注册表中删除当前摄像头")
-        btn_delete.clicked.connect(self._delete_camera)
-        toolbar.addWidget(btn_delete)
+        btn_videos = QPushButton("视频和照片")
+        btn_videos.setToolTip("查看已录制的视频和拍摄的照片")
+        btn_videos.clicked.connect(self._open_video_list)
+        toolbar.addWidget(btn_videos)
 
         toolbar.addStretch()
         main_v.addLayout(toolbar)
@@ -1617,6 +1786,12 @@ class MainWindow(QMainWindow):
         self._btn_record = QPushButton("录制视频")
         self._btn_record.setStyleSheet(self._red_btn_style())
         self._btn_record.clicked.connect(self._toggle_record)
+        self._btn_photo = QPushButton("拍照")
+        self._btn_photo.setStyleSheet("QPushButton { font-size: 13px; padding: 6px 16px; background-color: #2a5a6d; color: white; border-radius: 4px; } QPushButton:hover { background-color: #356a80; } QPushButton:disabled { background-color: #444; color: #888; }")
+        self._btn_photo.clicked.connect(self._take_photo)
+        self._btn_photo.setEnabled(False)
+        ctrl_row.addWidget(self._btn_photo)
+
         self._btn_record.setEnabled(False)
         ctrl_row.addWidget(self._btn_record)
 
@@ -1630,8 +1805,6 @@ class MainWindow(QMainWindow):
         self._btn_upload_detect.clicked.connect(self._upload_video_detect)
         ctrl_row.addWidget(self._btn_upload_detect)
 
-        self._chk_writedb = QCheckBox("写入数据库"); self._chk_writedb.setChecked(True)
-        ctrl_row.addWidget(self._chk_writedb)
         self._chk_preview = QCheckBox("显示预览"); self._chk_preview.setChecked(True)
         ctrl_row.addWidget(self._chk_preview)
         self._chk_undistort = QCheckBox("录制去畸变"); self._chk_undistort.setChecked(False)
@@ -1744,19 +1917,13 @@ class MainWindow(QMainWindow):
         self._reg.save()
         LogSignalBus.log(f"切换到摄像头: {name} | 标定: {calib or '无'} | 透视: {'已设' if has_pts else '未设'}")
 
-    def _delete_camera(self):
-        name = self._cmb_cameras.currentText()
-        cameras = self._reg.list_cameras()
-        if name not in cameras:
-            return
-        reply = QMessageBox.question(self, "确认删除",
-            f"确定要从注册表中删除摄像头「{name}」吗？\n\n（标定文件不会被删除）",
-            QMessageBox.Yes | QMessageBox.No)
-        if reply == QMessageBox.Yes:
-            self._reg.remove_camera(name)
-            self._reg.save()
-            self._refresh_camera_list()
-            LogSignalBus.log(f"已删除摄像头: {name}")
+    def _show_all_cameras(self):
+        """显示所有摄像头配置，支持编辑和添加"""
+        dlg = AllCamerasDialog(self._reg, self)
+        dlg.add_camera_requested.connect(self._open_camera_calib)
+        dlg.exec_()
+        self._refresh_camera_list()
+        self._on_camera_selected(self._cmb_cameras.currentText())
 
     def _sync_active_to_config(self):
         """在预览/检测前，将当前摄像头 profile 同步到 config1.json"""
@@ -1784,6 +1951,7 @@ class MainWindow(QMainWindow):
         self._is_previewing = True
         self._btn_preview.setText("⏹ 停止预览")
         self._btn_preview.setStyleSheet(self._red_btn_style())
+        self._btn_photo.setEnabled(True)
         self._btn_record.setEnabled(True)
         self._lbl_status.setText("● 预览中")
         self._lbl_status.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 12px;")
@@ -1795,6 +1963,7 @@ class MainWindow(QMainWindow):
             self._camera_thread.stop()
             # 不立即置 None，等线程自然退出防止 QThread 析构崩溃
         self._is_previewing = False
+        self._btn_photo.setEnabled(False)
         self._btn_preview.setText("开始预览")
         self._btn_preview.setStyleSheet(self._green_btn_style())
         self._lbl_status.setText("● 就绪")
@@ -1901,10 +2070,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请先开启预览再录制")
             return
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = os.path.join("videos", f"record_{ts}")
-        LogSignalBus.log(f"开始录制到: {out_dir}")
+        video_path = f"videos/record_{ts}.mp4"
+        LogSignalBus.log(f"开始录制: {video_path}")
         # 停止预览，更新 UI（先做，让用户看到反馈）
         self._stop_preview()
+        # 录制时自动关闭网格
+        self._grid_was_checked = self._chk_grid.isChecked()
+        self._chk_grid.setChecked(False)
         self._is_recording = True
         self._btn_record.setEnabled(True)
         self._btn_record.setText("⏹ 停止录制")
@@ -1914,12 +2086,12 @@ class MainWindow(QMainWindow):
         self._lbl_status.setText("录制中")
         self._lbl_status.setStyleSheet("color: #ff4444; font-weight: bold; font-size: 12px;")
         # 延迟 300ms 等相机释放，然后启动录制线程
-        QTimer.singleShot(300, lambda: self._start_record_delayed(out_dir))
+        QTimer.singleShot(300, lambda: self._start_record_delayed(video_path))
 
-    def _start_record_delayed(self, out_dir: str):
+    def _start_record_delayed(self, video_path: str):
         if not self._is_recording:
-            return  # 用户在延迟期间点了停止
-        self._record_worker = RecordWorker(self._cfg, out_dir, self._chk_undistort.isChecked())
+            return
+        self._record_worker = RecordWorker(self._cfg, video_path, self._chk_undistort.isChecked())
         self._record_worker.frame_ready.connect(self._show_frame)
         self._record_worker.time_updated.connect(self._lbl_record_time.setText)
         self._record_worker.error_occurred.connect(lambda m: (QMessageBox.warning(self, "错误", m), self._stop_record()))
@@ -1940,6 +2112,7 @@ class MainWindow(QMainWindow):
             self._record_worker.stop()
             # 不立即置 None
         self._is_recording = False
+        self._chk_grid.setChecked(self._grid_was_checked)
         self._btn_record.setText("录制视频")
         self._btn_record.setStyleSheet(self._red_btn_style())
         self._btn_preview.setEnabled(True)
@@ -1969,12 +2142,15 @@ class MainWindow(QMainWindow):
             pts = self._cfg.get("PTS_SRC_RATIO", [[0,0]]*4)
         all_zero = all(abs(p[0]) < 1e-6 and abs(p[1]) < 1e-6 for p in pts)
         if all_zero:
-            reply = QMessageBox.question(self, "未标定透视区域",
-                "当前摄像头尚未标定透视区域（PTS_SRC_RATIO 全为零）！\n\n"
-                "如果不标定，物理坐标计算将不准确。\n\n"
-                "是否现在进行透视标定？",
-                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
-            if reply == QMessageBox.Yes:
+            box = QMessageBox(self)
+            box.setWindowTitle("未标定透视区域")
+            box.setText("当前摄像头尚未标定透视区域！\n\n如果不标定，物理坐标计算将不准确。\n\n是否现在进行透视标定？")
+            btn_yes = box.addButton("去标定", QMessageBox.YesRole)
+            btn_no = box.addButton("跳过", QMessageBox.NoRole)
+            btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_yes:
                 self._open_perspective()
                 # 再次检查
                 if active:
@@ -1984,7 +2160,7 @@ class MainWindow(QMainWindow):
                     pts2 = self._cfg.get("PTS_SRC_RATIO", [[0,0]]*4)
                 if all(abs(p[0]) < 1e-6 and abs(p[1]) < 1e-6 for p in pts2):
                     return False
-            elif reply == QMessageBox.Cancel:
+            elif clicked == btn_cancel:
                 return False
         return True
 
@@ -2000,7 +2176,7 @@ class MainWindow(QMainWindow):
         self._sync_active_to_config()
         self._detect_worker = DetectionWorker(self._cfg)
         self._detect_worker.show_preview = self._chk_preview.isChecked()
-        self._detect_worker.write_db = self._chk_writedb.isChecked()
+        # 始终写入数据库
         self._detect_worker._save_video = self._chk_save_video.isChecked()
         self._detect_worker.frame_ready.connect(self._show_frame)
         self._detect_worker.stats_updated.connect(self._on_stats)
@@ -2061,9 +2237,12 @@ class MainWindow(QMainWindow):
 
     # ---------- 上传视频检测 ----------
     def _upload_video_detect(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择视频文件", "",
-                                               "视频 (*.mp4 *.avi *.mkv *.mov *.flv);;所有 (*)")
-        if not path:
+        dlg = RecordedVideoDialog(self, show_detect_btn=True)
+        dlg.detect_requested.connect(self._start_upload_detect)
+        dlg.exec_()
+
+    def _start_upload_detect(self, path: str):
+        if not path or not os.path.exists(path):
             return
         if not self._check_perspective():
             return
@@ -2075,7 +2254,7 @@ class MainWindow(QMainWindow):
         LogSignalBus.log(f"上传视频检测: {path}")
         self._detect_worker = DetectionWorker(self._cfg, video_path_override=path)
         self._detect_worker.show_preview = self._chk_preview.isChecked()
-        self._detect_worker.write_db = self._chk_writedb.isChecked()
+        # 始终写入数据库
         self._detect_worker._save_video = self._chk_save_video.isChecked()
         self._detect_worker.frame_ready.connect(self._show_frame)
         self._detect_worker.stats_updated.connect(self._on_stats)
@@ -2096,6 +2275,21 @@ class MainWindow(QMainWindow):
         viewer = TrajectoryViewer(self)
         viewer.exec_()
 
+    def _take_photo(self):
+        """保存当前预览帧为照片"""
+        if self._last_preview_frame is None:
+            QMessageBox.warning(self, "提示", "请先开启预览")
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = f"videos/photo_{ts}.jpg"
+        cv2.imwrite(path, self._last_preview_frame)
+        LogSignalBus.log(f"已拍照: {path}")
+
+    def _open_video_list(self):
+        """显示已录制视频和照片列表"""
+        dlg = RecordedVideoDialog(self)
+        dlg.exec_()
+
     def _open_video_player(self):
         """打开视频播放器"""
         default_dir = os.path.join(SCRIPT_DIR, "videos")
@@ -2105,9 +2299,7 @@ class MainWindow(QMainWindow):
             dlg = VideoPlayerDialog(path, self)
             dlg.exec_()
 
-    def _open_settings(self):
-        dlg = SettingsDialog(self._cfg, self)
-        dlg.exec_()
+    # 全局设置已移除
 
     def _open_camera_calib(self):
         dlg = CameraCalibDialog(self)

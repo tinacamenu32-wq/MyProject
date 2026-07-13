@@ -254,12 +254,18 @@ class TrajectoryViewer(QDialog):
                     user=mysql_cfg.get("USER","root"), password=mysql_cfg.get("PASSWORD","123456"),
                     database=mysql_cfg.get("DB","yolo_result"), charset="utf8mb4", connect_timeout=5)
                 cur = conn.cursor()
+                # 先查出关联视频路径
+                cur.execute("SELECT DISTINCT video_path FROM detect_result WHERE track_id=%s AND video_path != ''", (tid,))
+                video_paths = [r[0] for r in cur.fetchall() if r[0]]
+                # 删除数据库记录
                 cur.execute("DELETE FROM detect_result WHERE track_id=%s", (tid,))
-                n1 = cur.rowcount
                 cur.execute("DELETE FROM first_appearance_photo WHERE track_id=%s", (tid,))
-                n2 = cur.rowcount
                 conn.commit()
                 conn.close()
+                # 删除关联视频文件
+                for vp in video_paths:
+                    if os.path.exists(vp):
+                        os.remove(vp)
             except Exception as e:
                 self._sig_error.emit(str(e))
         from threading import Thread
