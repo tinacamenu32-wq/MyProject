@@ -87,6 +87,19 @@ CALIB_DIR = "calibration2"
 CAPTURED_DIR = "captured_images"
 FIRST_SIGHT_DIR = "first_sighting_photos"
 CALIB_RESULT_FILE = "calibration_data/camera_params_2.npz"
+CALIB_DATA_DIR = "calibration_data"
+
+def resolve_calib_path(calib_path: str) -> str:
+    """解析标定文件路径：先检查原路径，再尝试 calibration_data/ 目录下"""
+    if not calib_path:
+        return ""
+    if os.path.exists(calib_path):
+        return calib_path
+    # 尝试在 calibration_data/ 下查找（兼容只存文件名的旧数据）
+    alt = os.path.join(CALIB_DATA_DIR, os.path.basename(calib_path))
+    if os.path.exists(alt):
+        return alt
+    return calib_path  # 都不存在，返回原始路径供调用方报告错误
 
 # 默认摄像头 profile 模板
 DEFAULT_CAMERA_PROFILE = {
@@ -337,15 +350,21 @@ class CameraThread(QThread):
                 opened = False
                 for rtsp in urls:
                     LogSignalBus.log(f"尝试连接: {rtsp}")
-                    cap_tmp = cv2.VideoCapture(rtsp)
-                    _t0 = time.time()
-                    while time.time() - _t0 < 2.0:
-                        ret, _ = cap_tmp.read()
-                        if ret: self._cap = cap_tmp; opened = True; LogSignalBus.log(f"已连接: {rtsp}"); break
-                    if opened: break
-                    cap_tmp.release()
+                    result = [None]
+                    def _try(url):
+                        cap = cv2.VideoCapture(url)
+                        if cap.isOpened():
+                            ret, frame = cap.read()
+                            if ret and frame is not None: result[0] = cap; return
+                        cap.release()
+                    from threading import Thread as _Thr
+                    t = _Thr(target=_try, args=(rtsp,), daemon=True); t.start()
+                    t.join(timeout=4)
+                    if result[0] is not None:
+                        self._cap = result[0]; opened = True
+                        LogSignalBus.log(f"已连接: {rtsp}"); break
                 if not opened:
-                    self.error_occurred.emit(f"无法连接摄像头 {ip}\n\n请检查:\n1. IP 是否正确\n2. 摄像头是否在线\n3. 用户名密码是否正确")
+                    self.error_occurred.emit(f"无法连接摄像头 {ip}\n\n请检查:\n1. IP 是否正确\n2. 摄像头是否在线（可 ping {ip}）\n3. 用户名密码是否正确")
                     return
             else:
                 vp = cfg.get("VIDEO_PATH", "0")
@@ -362,7 +381,7 @@ class CameraThread(QThread):
             if not self._cap.isOpened():
                 self.error_occurred.emit("无法打开视频源")
                 return
-            cam_file = cfg.get("CAMERA_PARAM_FILE", "")
+            cam_file = resolve_calib_path(cfg.get("CAMERA_PARAM_FILE", ""))
             if os.path.exists(cam_file):
                 params = np.load(cam_file)
                 self._camera_matrix = params["camera_matrix"]
@@ -511,13 +530,19 @@ class DetectionWorker(QThread):
                     opened = False
                     for rtsp in urls:
                         self.log_message.emit(f"尝试连接: {rtsp}")
-                        cap_tmp = cv2.VideoCapture(rtsp)
-                        _t0 = time.time()
-                        while time.time() - _t0 < 2.0:
-                            ret, _ = cap_tmp.read()
-                            if ret: cap = cap_tmp; opened = True; self.log_message.emit(f"已连接: {rtsp}"); break
-                        if opened: break
-                        cap_tmp.release()
+                        result = [None]
+                        def _try(u):
+                            c = cv2.VideoCapture(u)
+                            if c.isOpened():
+                                r, f = c.read()
+                                if r and f is not None: result[0] = c; return
+                            c.release()
+                        from threading import Thread as _Thr
+                        t = _Thr(target=_try, args=(rtsp,), daemon=True); t.start()
+                        t.join(timeout=4)
+                        if result[0] is not None:
+                            cap = result[0]; opened = True
+                            self.log_message.emit(f"已连接: {rtsp}"); break
                     if not opened:
                         msg = f"无法连接摄像头 {ip}，请检查 IP/用户名/密码"
                         self.log_message.emit(f"❌ {msg}")
@@ -548,7 +573,7 @@ class DetectionWorker(QThread):
             frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
 
             # ---------- 去畸变 ----------
-            cam_file = cfg.get("CAMERA_PARAM_FILE", "")
+            cam_file = resolve_calib_path(cfg.get("CAMERA_PARAM_FILE", ""))
             if os.path.exists(cam_file):
                 params = np.load(cam_file)
                 camera_matrix = params["camera_matrix"]
@@ -855,7 +880,7 @@ class RecordWorker(QThread):
             # 加载去畸变参数
             camera_matrix, dist_coeffs = None, None
             if self._do_undistort:
-                cam_file = cfg.get("CAMERA_PARAM_FILE", "")
+                cam_file = resolve_calib_path(cfg.get("CAMERA_PARAM_FILE", ""))
                 if os.path.exists(cam_file):
                     p = np.load(cam_file)
                     camera_matrix, dist_coeffs = p["camera_matrix"], p["dist_coeffs"]
@@ -872,13 +897,17 @@ class RecordWorker(QThread):
                       f"rtsp://{user}:{passwd}@{ip}:554/Streaming/Channels/{ch}01"]
                 opened=False
                 for rtsp in urls:
-                    cap_tmp=cv2.VideoCapture(rtsp)
-                    _t0=time.time()
-                    while time.time()-_t0<2.0:
-                        ret,_=cap_tmp.read()
-                        if ret: cap=cap_tmp; opened=True; break
-                    if opened: break
-                    cap_tmp.release()
+                    result=[None]
+                    def _try(u):
+                        c=cv2.VideoCapture(u)
+                        if c.isOpened():
+                            r,f=c.read()
+                            if r and f is not None: result[0]=c; return
+                        c.release()
+                    from threading import Thread as _Thr
+                    t=_Thr(target=_try, args=(rtsp,), daemon=True); t.start()
+                    t.join(timeout=4)
+                    if result[0] is not None: cap=result[0]; opened=True; break
                 if not opened: self.error_occurred.emit(f"无法连接摄像头 {ip}，请检查 IP/用户名/密码"); return
                 passwd=""; user=""; ch=1
             else:
@@ -1251,7 +1280,7 @@ class PerspectiveDialog(QDialog):
         if not cap.isOpened():
             QMessageBox.warning(self,"错误","无法打开相机"); return
 
-        cam_file = cfg.get("CAMERA_PARAM_FILE","")
+        cam_file = resolve_calib_path(cfg.get("CAMERA_PARAM_FILE",""))
         do_undistort = False
         if os.path.exists(cam_file):
             p=np.load(cam_file); camera_matrix=p["camera_matrix"]; dist_coeffs=p["dist_coeffs"]; do_undistort=True
@@ -1597,13 +1626,36 @@ class CameraEditDialog(QDialog):
         self._edt_pass.setEchoMode(QLineEdit.Password); g.addWidget(self._edt_pass, 4, 1)
         g.addWidget(QLabel("通道:"), 5, 0); self._spn_ch = QSpinBox(); self._spn_ch.setValue(p.get("camera_channel",1)); self._spn_ch.setRange(1,16); g.addWidget(self._spn_ch, 5, 1)
         g.addWidget(QLabel("视频源:"), 6, 0); self._edt_video = QLineEdit(p.get("video_path","")); g.addWidget(self._edt_video, 6, 1)
-        g.addWidget(QLabel("标定文件:"), 7, 0); self._edt_calib = QLineEdit(p.get("calib_file","")); g.addWidget(self._edt_calib, 7, 1)
+        g.addWidget(QLabel("标定文件:"), 7, 0)
+        calib_row = QHBoxLayout()
+        self._edt_calib = QLineEdit(p.get("calib_file","")); calib_row.addWidget(self._edt_calib)
+        btn_browse = QPushButton("浏览"); btn_browse.setFixedWidth(60)
+        btn_browse.clicked.connect(self._browse_calib)
+        calib_row.addWidget(btn_browse)
+        g.addLayout(calib_row, 7, 1)
         layout.addLayout(g)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.button(QDialogButtonBox.Cancel).setText("取消")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _browse_calib(self):
+        """浏览 calibration_data/ 目录下的 .npz 标定文件"""
+        calib_dir = os.path.join(SCRIPT_DIR, "calibration_data")
+        if os.path.isdir(calib_dir):
+            start_dir = calib_dir
+        else:
+            start_dir = SCRIPT_DIR
+        path, _ = QFileDialog.getOpenFileName(self, "选择标定文件", start_dir,
+                                               "标定文件 (*.npz);;所有 (*)")
+        if path:
+            # 使用相对路径存储
+            try:
+                rel = os.path.relpath(path, SCRIPT_DIR)
+                self._edt_calib.setText(rel)
+            except ValueError:
+                self._edt_calib.setText(path)
 
     def get_name(self) -> str:
         return self._edt_name.text().strip()
@@ -1807,7 +1859,7 @@ class MainWindow(QMainWindow):
 
         self._chk_preview = QCheckBox("显示预览"); self._chk_preview.setChecked(True)
         ctrl_row.addWidget(self._chk_preview)
-        self._chk_undistort = QCheckBox("录制去畸变"); self._chk_undistort.setChecked(False)
+        self._chk_undistort = QCheckBox("录制去畸变"); self._chk_undistort.setChecked(True)
         self._chk_undistort.setToolTip("录制视频时应用相机标定去畸变")
         ctrl_row.addWidget(self._chk_undistort)
         self._chk_grid = QCheckBox("显示网格"); self._chk_grid.setChecked(True)
@@ -1906,6 +1958,8 @@ class MainWindow(QMainWindow):
 
         # 更新状态提示
         parts = []
+        if calib:
+            calib = resolve_calib_path(calib)
         if calib and os.path.exists(calib):
             parts.append(f"✅ 标定: {calib}")
         elif calib:
@@ -2331,7 +2385,7 @@ class MainWindow(QMainWindow):
             if cap and cap.isOpened():
                 ret, frame = cap.read()
                 if ret:
-                    cam_file = cfg.get("CAMERA_PARAM_FILE", "")
+                    cam_file = resolve_calib_path(cfg.get("CAMERA_PARAM_FILE", ""))
                     if os.path.exists(cam_file):
                         p = np.load(cam_file)
                         frame = cv2.undistort(frame, p["camera_matrix"], p["dist_coeffs"])
@@ -2471,6 +2525,21 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("TrajectoryCollector")
+
+    # 全局深色主题（消除 macOS 白色标题栏）
+    app.setStyle("Fusion")
+    from PyQt5.QtGui import QPalette
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(43, 43, 43))
+    palette.setColor(QPalette.WindowText, QColor(204, 204, 204))
+    palette.setColor(QPalette.Base, QColor(30, 30, 30))
+    palette.setColor(QPalette.AlternateBase, QColor(43, 43, 43))
+    palette.setColor(QPalette.Text, QColor(204, 204, 204))
+    palette.setColor(QPalette.Button, QColor(60, 60, 60))
+    palette.setColor(QPalette.ButtonText, QColor(204, 204, 204))
+    palette.setColor(QPalette.Highlight, QColor(42, 109, 42))
+    palette.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
+    app.setPalette(palette)
 
     # 启动前预加载模型（和 Trajectory1-4.py 一样在主线程加载，丝滑不卡）
     cfg = ConfigManager.instance()
